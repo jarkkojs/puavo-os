@@ -2,6 +2,7 @@
 # See UIDs for reserved user IDs.
 
 puavodesktop            (dynamically allocated)
+usb-factory             (dynamically allocated)
 puavo-role-student      977
 puavo-role-teacher      978
 puavo-role-admin        979

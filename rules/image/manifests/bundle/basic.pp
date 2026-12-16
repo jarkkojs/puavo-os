@@ -33,6 +33,7 @@ class image::bundle::basic {
   include ::tmux
   include ::udev
   include ::users
+  include ::usb_factory
   include ::use_urandom
   include ::woeusb
   include ::zram_configuration

@@ -1,0 +1,7 @@
+{
+  "puavo.service.usb-factory.enabled": {
+    "default": "false",
+    "description": "Enable/disable the USB Factory daemon that writes disk images for puavo-usb-factory",
+    "typehint": "bool"
+  }
+}

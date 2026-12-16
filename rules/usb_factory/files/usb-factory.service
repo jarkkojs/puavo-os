@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) Opinsys Oy 2025-2026
+
+[Unit]
+Description=USB Factory Daemon
+Requires=usb-factory.socket
+After=network.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/sbin/usb-factory
+User=root
+Group=root
+Restart=on-failure
+StateDirectory=usb-factory

@@ -88,6 +88,10 @@ mountpoint -q /state || exit 0
 
 status=0
 
+# Keep the USB port calibration of the USB Factory daemon on every host
+# type.
+puavo_link_to_state /var/lib/usb-factory || status=1
+
 read puavo_hosttype < /etc/puavo/hosttype
 case "$puavo_hosttype" in
   bootserver)

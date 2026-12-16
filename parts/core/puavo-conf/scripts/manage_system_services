@@ -416,6 +416,11 @@ set services {
       /etc/rc5.d/S01ulogd2 -> ../init.d/ulogd2
     }}
 
+  { usb-factory {
+      /etc/systemd/system/sockets.target.wants/usb-factory.socket
+        -> /etc/systemd/system/usb-factory.socket
+    }}
+
   { veyon {
       /etc/systemd/system/multi-user.target.wants/veyon.service
         -> /usr/lib/systemd/system/veyon.service
