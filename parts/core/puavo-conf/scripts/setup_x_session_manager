@@ -39,10 +39,10 @@ case "$(puavo-conf puavo.xsessions.default)" in
     usb_factory_uid='997'
 
     if ! passwd -qS "$usb_factory_user" >/dev/null 2>&1; then
-      # XXX using --groups disk might be a risk
-      useradd --system --create-home --home-dir "$usb_factory_home"     \
-              --comment "Puavo USB Factory" --groups disk --user-group \
-              --shell /bin/bash --uid "$usb_factory_uid" "$usb_factory_user"
+      useradd --system --create-home --home-dir "$usb_factory_home"   \
+              --comment "Puavo USB Factory" --groups usb-factory      \
+              --user-group --shell /bin/bash --uid "$usb_factory_uid" \
+              "$usb_factory_user"
     fi
     ;;
 

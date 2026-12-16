@@ -1,0 +1,159 @@
+#!/usr/bin/python3
+
+# Call methods of the USB Factory daemon (org.puavo.UsbFactory) for
+# puavo-usb-factory.  Tcl cannot use Unix sockets or pass descriptors, so
+# this prints each Varlink reply as one line of JSON on standard output.
+#
+# With a method argument, make one call and exit.  Otherwise read calls
+# from standard input, one JSON object per line with the keys "method",
+# "parameters" and optionally "image", and answer each with one line.
+
+import argparse
+import json
+import os
+import socket
+import sys
+
+INTERFACE = 'org.puavo.UsbFactory'
+
+
+class Connection:
+    def __init__(self, path, timeout):
+        self.buffer = b''
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.sock.settimeout(timeout)
+            self.sock.connect(path)
+        except OSError:
+            self.sock.close()
+            raise
+
+    def close(self):
+        self.sock.close()
+
+    def send(self, method, parameters, more=False, image_fd=None):
+        call = {'method': f'{INTERFACE}.{method}', 'parameters': parameters}
+        if more:
+            call['more'] = True
+        fds = []
+        if image_fd is not None:
+            call['parameters'] = dict(parameters, image=0)
+            fds.append(image_fd)
+        message = json.dumps(call).encode('utf-8') + b'\0'
+
+        sent = socket.send_fds(self.sock, [message], fds)
+        if sent < len(message):
+            self.sock.sendall(message[sent:])
+
+    def replies(self):
+        """Yield replies until one does not continue."""
+        while True:
+            while b'\0' not in self.buffer:
+                chunk = self.sock.recv(65536)
+                if not chunk:
+                    raise ConnectionError('connection closed by the daemon')
+                self.buffer += chunk
+            frame, self.buffer = self.buffer.split(b'\0', 1)
+            reply = json.loads(frame)
+            yield reply
+            if not reply.get('continues', False):
+                return
+
+
+def print_reply(reply):
+    print(json.dumps(reply, separators=(',', ':')), flush=True)
+
+
+def open_image(path):
+    return os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+
+
+def call(connection, args):
+    parameters = json.loads(args.parameters)
+    if not isinstance(parameters, dict):
+        raise ValueError('parameters must be a JSON object')
+
+    image_fd = None if args.image is None else open_image(args.image)
+    try:
+        connection.send(args.method, parameters, args.more, image_fd)
+    finally:
+        if image_fd is not None:
+            os.close(image_fd)
+
+    status = 0
+    for reply in connection.replies():
+        print_reply(reply)
+        if 'error' in reply:
+            status = 1
+    return status
+
+
+def forward(connection):
+    for line in sys.stdin:
+        request = json.loads(line)
+        if not isinstance(request, dict) or 'method' not in request:
+            raise ValueError(f'invalid request: {line.strip()}')
+
+        image_fd = None
+        if 'image' in request:
+            try:
+                image_fd = open_image(request['image'])
+            except OSError as e:
+                # The daemon was not called, report this like its errors.
+                print_reply({'error': 'ImageOpenFailed',
+                             'parameters': {'path': request['image'],
+                                            'reason': e.strerror}})
+                continue
+
+        try:
+            connection.send(request['method'],
+                            request.get('parameters', {}),
+                            image_fd=image_fd)
+        finally:
+            if image_fd is not None:
+                os.close(image_fd)
+
+        for reply in connection.replies():
+            print_reply(reply)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=f'Call methods of {INTERFACE}.')
+    parser.add_argument('--image', metavar='PATH',
+                        help='pass PATH as the image descriptor')
+    parser.add_argument('--more', action='store_true',
+                        help='request a stream of replies')
+    parser.add_argument('--socket', default='/run/usb-factory.sock',
+                        help='daemon socket (default: %(default)s)')
+    parser.add_argument('--timeout', default=10.0, type=float,
+                        help='seconds to wait for a reply without --more '
+                             '(default: %(default)s)')
+    parser.add_argument('method', nargs='?',
+                        help='method to call instead of reading calls '
+                             'from standard input')
+    parser.add_argument('parameters', nargs='?', default='{}',
+                        help='parameters as a JSON object '
+                             '(default: %(default)s)')
+    args = parser.parse_args()
+
+    if args.method is None and (args.image or args.more):
+        parser.error('--image and --more require a method')
+
+    try:
+        connection = Connection(args.socket,
+                                None if args.more else args.timeout)
+        try:
+            if args.method is None:
+                return forward(connection)
+            return call(connection, args)
+        finally:
+            connection.close()
+    except (OSError, ValueError) as e:
+        print(f'{parser.prog}: {e}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -3,6 +3,8 @@
 package require json
 package require json::write
 
+::json::write indented 0
+
 wm attributes . -fullscreen 1
 wm protocol . WM_DELETE_WINDOW { }      ;# do not allow window close
 
@@ -24,8 +26,7 @@ set image_info {
 
 set ui_messages {}
 array set rotating_port_labels ""
-array set port_labels ""
-set writable_labels false
+set settings_mode false
 
 set content_ids [dict create]
 set custom_image_choice ""
@@ -48,16 +49,36 @@ array set paths [list \
   flash_drive_white     /usr/share/puavo-usb-factory/flash-drive-white.png   \
   flash_drive_yellow    /usr/share/puavo-usb-factory/flash-drive-yellow.png  \
   puavo_usb_factory_workdir $::env(HOME)/.puavo/usb-factory                  \
+  varlink_helper /usr/lib/puavo-usb-factory/puavo-usb-factory-varlink        \
 ]
 
-set pci_path_dir /dev/disk/by-path
+# The USB Factory daemon writes the disks.  We talk to it through
+# puavo-usb-factory-varlink, which forwards one call per line.
+set varlink_bridge    ""
+set varlink_callbacks [list]
+set daemon_available  ""
+set poll_pending      false
 
-set diskdevices  [dict create]
-set usbports     [dict create]
-set new_usbports [dict create]
+set displayed_slots [list]
+set saved_slots     [dict create]
+set known_jobs      [dict create]
+set logged_jobs     [dict create]
 
-set calibration_in_progress true
-set next_calibration_entry ""
+set checksum_fh       ""
+set checksum_key      ""
+set checksum_failures [dict create]
+set image_checksums   [dict create]
+set image_versions    [dict create]
+set setimage_failures [dict create]
+set setimage_pending  [dict create]
+
+set calibration_fh          ""
+set calibration_in_progress false
+set calibration_session     ""
+set calibration_slots       [list]
+set calibration_started     0
+set next_calibration_entry  ""
+set usbport_images [dict create]
 
 proc logger {args} {
   catch { exec logger -t puavo-usb-factory {*}$args & }
@@ -282,524 +303,574 @@ proc update_image_info_loop {} {
   after 10000 update_image_info_loop
 }
 
-proc close_if_open {devpath} {
-  global diskdevices
-
-  set fh [dict get $diskdevices $devpath fh]
-  if {$fh ne ""} {
-    catch { close $fh }
+proc dict_get_or {dictionary default args} {
+  if {[dict exists $dictionary {*}$args]} {
+    return [dict get $dictionary {*}$args]
   }
-  dict set diskdevices $devpath fh ""
+  return $default
 }
 
-proc start_preparation {devpath countdown} {
-  global diskdevices
+proc set_daemon_available {available} {
+  global daemon_available
 
-  if {![dict exists $diskdevices $devpath]} {
-    return
+  if {$daemon_available eq $available} { return }
+  set daemon_available $available
+
+  if {$available} {
+    logger -p user.notice "connected to the USB Factory daemon"
+  } else {
+    logger -p user.err "cannot connect to the USB Factory daemon"
   }
-  if {[dict get $diskdevices $devpath state] ne "start_writing"} {
-    return
-  }
-
-  set_usbicon_state $devpath start_writing
-
-  if {$countdown == 0} {
-    set_devstate $devpath writing
-    return
-  }
-
-  incr countdown -1
-  after 250 [list start_preparation $devpath $countdown]
 }
 
-proc start_operating {devpath cmd} {
-  set fh [open "|$cmd"]
+proc start_varlink_bridge {} {
+  global paths varlink_bridge
+
+  if {[catch { open "|[list $paths(varlink_helper)]" r+ } fh]} {
+    logger -p user.err "could not start $paths(varlink_helper): $fh"
+    after 3000 start_varlink_bridge
+    return
+  }
+
+  fconfigure $fh -blocking 0 -buffering line -encoding utf-8
+  fileevent $fh readable [list handle_varlink_replies $fh]
+  set varlink_bridge $fh
+}
+
+proc stop_varlink_bridge {} {
+  global varlink_bridge varlink_callbacks
+
+  set fh        $varlink_bridge
+  set callbacks $varlink_callbacks
+  set varlink_bridge    ""
+  set varlink_callbacks [list]
+
+  fconfigure $fh -blocking 1
+  catch { close $fh }
+  set_daemon_available false
+
+  foreach callback $callbacks {
+    {*}$callback [dict create error BridgeClosed]
+  }
+
+  after 3000 start_varlink_bridge
+}
+
+# Call $method with $parameters (a JSON object) and pass the reply to
+# $callback.  With $image, the file is passed as the descriptor 0.
+proc varlink_call {method parameters callback {image ""}} {
+  global varlink_bridge varlink_callbacks
+
+  if {$varlink_bridge eq ""} {
+    {*}$callback [dict create error BridgeClosed]
+    return
+  }
+
+  set request [list method     [::json::write string $method] \
+                    parameters $parameters]
+  if {$image ne ""} {
+    lappend request image [::json::write string $image]
+  }
+
+  lappend varlink_callbacks $callback
+  if {[catch { puts $varlink_bridge [::json::write object {*}$request] } \
+             errmsg]} {
+    logger -p user.err "could not send $method: $errmsg"
+    stop_varlink_bridge
+  }
+}
+
+proc handle_varlink_replies {fh} {
+  global varlink_bridge varlink_callbacks
+
+  while {$fh eq $varlink_bridge && [gets $fh line] >= 0} {
+    set callback [lindex $varlink_callbacks 0]
+    set varlink_callbacks [lrange $varlink_callbacks 1 end]
+
+    if {[catch { ::json::json2dict $line } reply]} {
+      logger -p user.err "invalid reply from puavo-usb-factory-varlink: $line"
+      set reply [dict create error InvalidReply]
+    } else {
+      set_daemon_available true
+    }
+
+    {*}$callback $reply
+  }
+
+  if {$fh eq $varlink_bridge && [eof $fh]} {
+    stop_varlink_bridge
+  }
+}
+
+proc log_varlink_error {method reply} {
+  set error [dict get $reply error]
+  if {$error eq "BridgeClosed"} { return }
+
+  logger -p user.err \
+         "$method failed: $error [dict_get_or $reply {} parameters]"
+}
+
+proc poll_daemon {} {
+  global poll_pending
+
+  after 1000 poll_daemon
+
+  if {$poll_pending} { return }
+  set poll_pending true
+
+  # List the jobs before the slots.  A job listed before a slot is seen
+  # empty belongs to a disk that has already been removed.
+  varlink_call ListJobs [::json::write object] handle_jobs
+}
+
+proc handle_jobs {reply} {
+  global poll_pending
+
+  if {[dict exists $reply error]} {
+    set poll_pending false
+    log_varlink_error ListJobs $reply
+    return
+  }
+
+  varlink_call ListSlots [::json::write object] \
+               [list handle_slots [dict get $reply parameters jobs]]
+}
+
+proc handle_slots {jobs reply} {
+  global poll_pending
+
+  set poll_pending false
+
+  if {[dict exists $reply error]} {
+    log_varlink_error ListSlots $reply
+    return
+  }
+
+  update_slots [dict get $reply parameters slots] $jobs
+}
+
+proc update_slots {slots jobs} {
+  global calibration_fh calibration_started known_jobs logged_jobs \
+         saved_slots
+
+  set saved_slots [dict create]
+  foreach slot $slots {
+    dict set saved_slots [dict get $slot slot] $slot
+  }
+
+  set job_ids [dict create]
+  foreach job $jobs {
+    dict set job_ids [dict get $job id] 1
+  }
+  dict for {id _} $logged_jobs {
+    if {![dict exists $job_ids $id]} { dict unset logged_jobs $id }
+  }
+
+  if {$calibration_fh ne ""} { return }
+
+  if {[dict size $saved_slots] == 0} {
+    show_slots [list]
+    if {[clock milliseconds] - $calibration_started >= 30000} {
+      logger -p user.notice "no calibrated slots"
+      start_calibration
+    }
+    return
+  }
+
+  show_slots [dict keys $saved_slots]
+
+  dict for {slot_number slot} $saved_slots {
+    set slot_jobs [list]
+    foreach job $jobs {
+      if {[dict get $job slot] == $slot_number} { lappend slot_jobs $job }
+    }
+
+    if {[dict get $slot mediaStatus] eq "noMedia"} {
+      dict set known_jobs $slot_number [
+        lmap job $slot_jobs { dict get $job id }
+      ]
+      set_usbicon_state $slot_number nomedia
+      continue
+    }
+
+    # Jobs that existed while the slot was empty are not for this disk.
+    set known [dict_get_or $known_jobs {} $slot_number]
+    set current_job ""
+    foreach job $slot_jobs {
+      if {[dict get $job id] ni $known} {
+        set current_job $job
+        break
+      }
+    }
+
+    show_job_state $slot_number $slot $current_job
+  }
+
+  reconcile_images
+}
+
+proc slot_image_version {slot} {
+  global image_versions
+
+  if {![dict exists $slot image path]} { return "" }
+
+  set path [dict get $slot image path]
+  dict_get_or $image_versions [file tail $path] $path
+}
+
+proc format_eta {seconds} {
+  return "[expr { $seconds / 60 }]min [expr { $seconds % 60 }]s"
+}
+
+proc show_job_state {slot_number slot job} {
+  global logged_jobs
+
+  set version [slot_image_version $slot]
+
+  if {$job eq ""} {
+    if {[dict exists $slot image]} {
+      set_usbicon_state $slot_number start_writing $version
+    } else {
+      set_usbicon_state $slot_number noimage
+    }
+    return
+  }
+
+  set id    [dict get $job id]
+  set state [dict get $job state]
+  set logid "slot $slot_number ([dict get $job devnode])"
+
+  if {[dict get $state status] eq "active"} {
+    if {![dict exists $logged_jobs $id]} {
+      dict set logged_jobs $id active
+      logger -p user.notice "writing $version to $logid"
+    }
+
+    set percentage ""
+    set bytes_total [dict_get_or $state 0 bytesTotal]
+    if {[dict exists $state bytesDone] && $bytes_total > 0} {
+      set percentage [
+        expr { round(100.0 * [dict get $state bytesDone] / $bytes_total) }
+      ]
+    }
+
+    set eta ""
+    if {[dict exists $state etaSeconds]} {
+      set eta [format_eta [dict get $state etaSeconds]]
+    }
+
+    if {[dict_get_or $state writing phase] eq "verifying"} {
+      set_usbicon_state $slot_number verifying $version $percentage $eta
+    } else {
+      set_usbicon_state $slot_number writing $version $percentage $eta
+    }
+    return
+  }
+
+  set outcome [dict get $state outcome]
+  if {[dict get $outcome status] eq "success"} {
+    set ui_state finished
+    set logmsg   "finished writing $version to $logid"
+  } else {
+    set kind [dict get $outcome details kind]
+    if {$kind eq "InsufficientStorage"} {
+      set ui_state nospaceondevice
+    } else {
+      set ui_state error
+    }
+    set logmsg "writing $version to $logid failed: $kind"
+    if {[dict exists $outcome details details]} {
+      append logmsg " [dict get $outcome details details]"
+    }
+  }
+
+  if {[dict_get_or $logged_jobs "" $id] ne "completed"} {
+    dict set logged_jobs $id completed
+    logger -p user.notice $logmsg
+  }
+
+  set_usbicon_state $slot_number $ui_state $version
+}
+
+# Return the SHA-256 digest of $path, or an empty string while it is
+# being computed in the background.
+proc image_checksum {path} {
+  global checksum_failures checksum_fh checksum_key image_checksums
+
+  if {[catch { file stat $path st }]} { return "" }
+  set key [list $path $st(dev) $st(ino) $st(size) $st(mtime)]
+
+  if {[dict exists $image_checksums $key]} {
+    return [dict get $image_checksums $key]
+  }
+  if {$checksum_key eq $key} { return "" }
+  if {[clock milliseconds] - [dict_get_or $checksum_failures 0 $key] \
+        < 30000} {
+    return ""
+  }
+
+  if {$checksum_fh ne ""} {
+    catch { exec kill {*}[pid $checksum_fh] }
+    fconfigure $checksum_fh -blocking 1
+    catch { close $checksum_fh }
+    set checksum_fh ""
+  }
+
+  logger -p user.info "computing the checksum of $path"
+
+  if {[catch { open "|[list nice -n 10 sha256sum $path]" } fh]} {
+    logger -p user.err "could not compute the checksum of $path: $fh"
+    dict set checksum_failures $key [clock milliseconds]
+    return ""
+  }
+
   fconfigure $fh -blocking 0
-  fileevent $fh readable [list handle_fileevent $devpath]
-  return $fh
+  fileevent $fh readable [list handle_image_checksum $fh $key]
+  set checksum_fh  $fh
+  set checksum_key $key
+  return ""
 }
 
-proc start_verifying {devpath} {
-  global diskdevices pci_path_dir
+proc handle_image_checksum {fh key} {
+  global checksum_failures checksum_fh checksum_key image_checksums
 
-  set image_path [dict get $diskdevices $devpath image_path]
-  set image_size [dict get $diskdevices $devpath image_size]
-  set version    [dict get $diskdevices $devpath version]
-  if {$image_path eq "" || $image_size eq "" || $version eq ""} {
-    set_devstate $devpath error
-    return ""
-  }
+  append ::checksum_output($fh) [read $fh]
+  if {![eof $fh]} { return }
 
-  # set access time of image file so that it can be used
-  # by other scripts to test if it is still in use (or may be removed?)
-  catch { file atime $image_path [clock seconds] }
+  set output $::checksum_output($fh)
+  unset ::checksum_output($fh)
 
-  set cmd "nice -n 20 ionice -c 3 pv -b -n $image_path | nice -n 20 ionice -c 3 cmp -n $image_size ${pci_path_dir}/${devpath} - 2>@1"
-  start_operating $devpath $cmd
-}
+  set checksum_fh  ""
+  set checksum_key ""
 
-proc start_writing {devpath} {
-  global diskdevices pci_path_dir
-
-  set image_path [dict get $diskdevices $devpath image_path]
-  set image_size [dict get $diskdevices $devpath image_size]
-  set version    [dict get $diskdevices $devpath version]
-  if {$image_path eq "" || $image_size eq "" || $version eq ""} {
-    set_devstate $devpath error
-    return ""
-  }
-
-  # set access time of image file so that it can be used
-  # by other scripts to test if it is still in use (or may be removed?)
-  catch { file atime $image_path [clock seconds] }
-
-  set cmd "nice -n 20 ionice -c 3 pv -b -n $image_path | nice -n 20 ionice -c 3 dd of=${pci_path_dir}/${devpath} conv=fsync,nocreat status=none 2>@1"
-  start_operating $devpath $cmd
-}
-
-proc set_device_eta {devpath bytes_handled} {
-  global diskdevices
-
-  set image_size [dict get $diskdevices $devpath image_size]
-
-  set current_time_in_ms [clock milliseconds]
-
-  set progress_list [dict get $diskdevices $devpath progress_list]
-  lappend progress_list $current_time_in_ms $bytes_handled
-  dict set diskdevices $devpath progress_list $progress_list
-
-  set time_cutpoint [expr { $current_time_in_ms - 60000 }]
-
-  set cut_progress_times [list]
-  set progress_list [dict get $diskdevices $devpath progress_list]
-  foreach {old_time_in_ms old_bytes_handled} $progress_list {
-    if {$old_time_in_ms >= $time_cutpoint} {
-      lappend cut_progress_times $old_time_in_ms $old_bytes_handled
-    }
-  }
-  dict set diskdevices $devpath progress_list $cut_progress_times
-
-  lassign $cut_progress_times first_time first_bytes_handled
-
-  set percentage [expr { round(100.0 * $bytes_handled / $image_size) }]
-
-  if {[dict get $diskdevices $devpath state] eq "writing"} {
-    # When we are in writing phase, we do some tricks in the ETA
-    # calculation, because the initial estimates are too optimistic
-    # and there will be a verification step afterwards.
-    set eta_image_size [expr { int(1.17 * $image_size) }]
-  } else {
-    set eta_image_size $image_size
-  }
-
-  set eta ""
-  if {$first_time ne "" && $first_bytes_handled ne ""} {
-    set bytes_diff [expr { $bytes_handled - $first_bytes_handled }]
-    set time_diff  [expr { $current_time_in_ms - $first_time }]
-    set bytes_left [expr { $eta_image_size - $bytes_handled }]
-
-    if {$time_diff > 0} {
-      set speed [expr { $bytes_diff / $time_diff }]
-      if {$speed > 0} {
-        set eta_in_ms [expr { $bytes_left / $speed }]
-        set eta_in_s [expr { round($eta_in_ms / 1000.0) }]
-        set eta "[expr { $eta_in_s / 60 }]min [expr { $eta_in_s % 60 }]s"
-      }
-    }
-  }
-
-  set_devstate $devpath progress $percentage $eta
-}
-
-proc lookup_usbdevice_model {devpath} {
-  set usbdevice_model "?"
-
-  if {![regexp {usb-[0-9]+:(.*)-scsi-} $devpath _ usbport]} {
-    return $usbdevice_model
-  }
-  catch {
-    set paths [glob "/sys/bus/usb/devices/*-${usbport}"]
-    if {[llength $paths] == 1} {
-      set usbport_syspath [lindex $paths 0]
-      set manufacturer [read_file "${usbport_syspath}/../manufacturer"]
-      set product      [read_file "${usbport_syspath}/../product"]
-      set usbdevice_model "${manufacturer} ${product}"
-    }
-  }
-
-  return $usbdevice_model
-}
-
-proc dev_logid {devpath} {
-  global diskdevices pci_path_dir
-
-  set port_id [dict get $diskdevices $devpath port_id]
-  set label [get_label $port_id]
-  set usbdevice_model [dict get $diskdevices $devpath model]
-  return "$label (${pci_path_dir}/${devpath} | $usbdevice_model)"
-}
-
-proc log_operation_time {devpath op_name op_time_key} {
-  global diskdevices
-  set op_time [expr {
-    int(([clock milliseconds]
-           - [dict get $diskdevices $devpath $op_time_key]) / 1000.0)
-  }]
-  logger -p user.notice \
-         "$op_name of [dev_logid $devpath] finished in $op_time seconds"
-}
-
-proc handle_fileevent {devpath} {
-  global diskdevices
-
-  set fh [dict get $diskdevices $devpath fh]
-  set chars_returned [gets $fh progressline]
-
-  if {[eof $fh]} {
-    fconfigure $fh -blocking 1
-    if {[catch { close $fh }]} {
-      set state [dict get $diskdevices $devpath state]
-      if {$state eq "verifying"} {
-        logger -p user.notice "verification failed on [dev_logid $devpath]"
-        set_devstate $devpath start_writing
-      } else {
-        set_devstate $devpath error
-      }
-    } else {
-      switch -- [dict get $diskdevices $devpath state] {
-        writing { set_devstate $devpath verifying_after_write }
-        verifying -
-        verifying_after_write {
-          set_devstate $devpath finished
-        }
-      }
-    }
+  fconfigure $fh -blocking 1
+  set path [lindex $key 0]
+  if {[catch { close $fh } errmsg]
+      || ![regexp {^\\?([0-9a-f]{64}) } $output _ checksum]} {
+    logger -p user.err "could not compute the checksum of $path: $errmsg"
+    dict set checksum_failures $key [clock milliseconds]
     return
   }
 
-  if {$chars_returned <= 0} { return }
-
-  set bytes_written [string trim $progressline]
-  # $bytes_written might be an error string, do not handle that
-  if {[string is integer -strict $bytes_written]} {
-    set_device_eta $devpath $bytes_written
-  }
+  dict set image_checksums $key $checksum
+  reconcile_images
 }
 
-proc set_ui_status_to_nomedia {devpath} {
-  global diskdevices
+# Assign the current image to the empty slots that do not have it.
+proc reconcile_images {} {
+  global calibration_fh image_info image_versions saved_slots \
+         setimage_failures setimage_pending
 
-  if {![dict exists $diskdevices $devpath]} {
-    return
+  if {$calibration_fh ne ""} { return }
+
+  set path     [dict get $image_info image_path]
+  set checksum ""
+  if {$path ne ""} {
+    set checksum [image_checksum $path]
   }
 
-  if {[dict get $diskdevices $devpath state] eq "nomedia"} {
-    logger -p user.info "no media on [dev_logid $devpath]"
-    set_usbicon_state $devpath nomedia
-  }
-}
+  dict for {slot_number slot} $saved_slots {
+    if {[dict get $slot mediaStatus] ne "noMedia"} { continue }
+    if {[dict exists $setimage_pending $slot_number]} { continue }
 
-proc quick_verify_check {devpath} {
-  global diskdevices pci_path_dir
+    set assigned_path     [dict_get_or $slot "" image path]
+    set assigned_checksum [dict_get_or $slot "" image checksum]
 
-  # A heuristic, not exact... check if first and last megabytes match
-  # on device with image.  If this succeeds we must verify the whole
-  # disk image on device, and if that fails we will start writing.
-
-  set image_path [dict get $diskdevices $devpath image_path]
-  set image_size [dict get $diskdevices $devpath image_size]
-
-  if {$image_path eq ""} { error "could not lookup image path" }
-  if {$image_size eq ""} { error "could not lookup image size" }
-
-  set chk_bytecount   [expr { min($image_size, 4096) }]
-  set end_block_start [expr { $image_size - $chk_bytecount }]
-
-  set full_devpath "${pci_path_dir}/${devpath}"
-
-  try {
-    exec cmp -n $chk_bytecount $full_devpath $image_path
-  } on error {} { return false }
-
-  try {
-    exec cmp -i $end_block_start -n $chk_bytecount $full_devpath $image_path
-  } on error {} { return false }
-
-  return true
-}
-
-proc set_devstate {devpath state args} {
-  global diskdevices port_labels
-
-  set port_id [dict get $diskdevices $devpath port_id]
-  if {($port_labels($port_id) eq "") && ($state ne "nomedia")} {
-    # do not act on devices that are not mapped to UI, except for "nomedia"
-    return
-  }
-
-  switch -- $state {
-    error {
-      logger -p user.warning "error occurred on [dev_logid $devpath]"
-
-      close_if_open $devpath
-      dict set diskdevices $devpath state error
-      set_usbicon_state $devpath error
-    }
-
-    finished {
-      log_operation_time $devpath verifying verify_start_time
-
-      close_if_open $devpath
-      dict set diskdevices $devpath state finished
-      set_usbicon_state $devpath finished
-    }
-
-    nomedia {
-      set current_state [dict get $diskdevices $devpath state]
-      switch -- $current_state {
-        nomedia               {}
-        verifying             -
-        verifying_after_write -
-        writing               {
-          set_devstate $devpath error
-        }
-        default {
-          close_if_open $devpath
-
-          # preserve some of the attributes
-          dict set diskdevices $devpath fh            ""
-          dict set diskdevices $devpath image_path    ""
-          dict set diskdevices $devpath image_size    ""
-          dict set diskdevices $devpath model         ""
-          dict set diskdevices $devpath progress_list [list]
-          dict set diskdevices $devpath state         nomedia
-          dict set diskdevices $devpath version       ""
-
-          if {$current_state eq "error"} {
-            # show error message for five seconds in UI
-            after 5000 [list set_ui_status_to_nomedia $devpath]
-          } else {
-            set_ui_status_to_nomedia $devpath
-          }
-        }
+    if {$checksum eq ""} {
+      # Do not leave an outdated image to be written while the new
+      # checksum is not known yet.
+      if {$assigned_path ne "" && $assigned_path ne $path} {
+        dict set setimage_pending $slot_number 1
+        varlink_call Reset [::json::write object slot $slot_number] \
+                     [list handle_reset $slot_number $assigned_path]
       }
+      continue
     }
 
-    nospaceondevice {
-      logger -p user.warning "not enough space on [dev_logid $devpath]"
-
-      close_if_open $devpath
-      dict set diskdevices $devpath state nospaceondevice
-      set_usbicon_state $devpath nospaceondevice
+    if {$assigned_path eq $path && $assigned_checksum eq $checksum} {
+      continue
     }
 
-    progress {
-      lassign $args percentage eta
-      set state [dict get $diskdevices $devpath state]
-      switch -- $state {
-        verifying -
-        verifying_after_write -
-        writing { set_usbicon_state $devpath $state $percentage $eta }
-      }
+    set key [list $slot_number $path $checksum]
+    if {[clock milliseconds] - [dict_get_or $setimage_failures 0 $key] \
+          < 30000} {
+      continue
     }
 
-    start_writing {
-      logger -p user.notice "preparing to write to [dev_logid $devpath]"
-
-      dict set diskdevices $devpath state start_writing
-      start_preparation $devpath 41
-    }
-
-    verifying_after_write -
-    verifying {
-      if {$state eq "verifying_after_write"} {
-        log_operation_time $devpath writing write_start_time
-      }
-
-      logger -p user.warning "verifying device [dev_logid $devpath]"
-
-      if {[quick_verify_check $devpath]} {
-        set fh [start_verifying $devpath]
-        dict set diskdevices $devpath fh $fh
-        if {$fh ne ""} {
-          dict set diskdevices $devpath verify_start_time [clock milliseconds]
-          dict set diskdevices $devpath state $state
-          set_usbicon_state $devpath $state
-        }
-      } else {
-        # if image is not in disk, move on to start_writing
-        logger -p user.warning \
-               "quick verification check failed on [dev_logid $devpath]"
-        set_devstate $devpath start_writing
-      }
-    }
-
-    writing {
-      logger -p user.info "writing to device [dev_logid $devpath]"
-
-      set fh [start_writing $devpath]
-      dict set diskdevices $devpath fh $fh
-
-      if {$fh ne ""} {
-        dict set diskdevices $devpath write_start_time [clock milliseconds]
-        dict set diskdevices $devpath state writing
-        set_usbicon_state $devpath writing
-      }
-    }
-  }
-}
-
-proc get_device_size {devpath} {
-  global pci_path_dir
-
-  set device_size ""
-  set full_devpath "${pci_path_dir}/${devpath}"
-
-  if {[catch { set f [open $full_devpath r] } err]} {
-    logger -p user.warning "error while opening $full_devpath: $err"
-    return $device_size
-  }
-  catch {
-    seek $f 0 end
-    set device_size [tell $f]
-  }
-
-  catch { close $f }
-  return $device_size
-}
-
-proc check_for_space_in_device {devpath} {
-  global diskdevices
-
-  set device_size [get_device_size $devpath]
-  set image_size  [dict get $diskdevices $devpath image_size]
-
-  if {$device_size eq ""} { error "could not get device size" }
-  if {$image_size  eq ""} { error "could not get image size"  }
-
-  expr { $device_size >= $image_size }
-}
-
-proc find_next_calibration_entry {} {
-  global next_calibration_entry port_labels
-
-  if {$next_calibration_entry eq ""} {
-    set sorted_entries [
-      lsort -dictionary \
-            [lmap {k v} [array get port_labels] { expr {$v} } ]
+    dict set image_versions [file tail $path] [dict get $image_info version]
+    dict set setimage_pending $slot_number 1
+    set parameters [
+      ::json::write object slot     $slot_number                   \
+                           image    0                              \
+                           path     [::json::write string $path]     \
+                           checksum [::json::write string $checksum]
     ]
-    if {[llength $sorted_entries] == 0} {
-      set next_calibration_entry 1
-    } else {
-      set next_calibration_entry [string trim [lindex $sorted_entries end]]
-    }
-  }
-
-  if {[regexp {^(.*?)([0-9]+)$} $next_calibration_entry _ prefix number]} {
-    set next_calibration_entry "${prefix}[expr { $number + 1 }]"
-  } else {
-    set next_calibration_entry "${next_calibration_entry}2"
+    varlink_call SetImage $parameters [list handle_set_image $key] $path
   }
 }
 
-proc set_port_label {port_id value} {
-  global port_labels
+proc handle_set_image {key reply} {
+  global setimage_failures setimage_pending
 
-  set port_labels($port_id) $value
-  set_rotating_label $port_id port $value
-  set_rotating_label $port_id messages [list]
-}
+  lassign $key slot_number path
+  dict unset setimage_pending $slot_number
 
-proc activate_calibration {{mode ""}} {
-  global diskdevices next_calibration_entry port_labels writable_labels
-
-  if {$mode eq "initial"} {
-    foreach {k v} [array get port_labels] {
-      set_port_label $k ""
-    }
-
-    set next_calibration_entry 1
-
-    update_port_labels_on_disk
-    update_diskdevices true
-  }
-
-  if {$writable_labels} {
-    switch_ui_mode calibration
-  } else {
-    switch_ui_mode normal
-  }
-}
-
-proc add_new_port_if_calibrating {port_id} {
-  global calibration_in_progress next_calibration_entry port_labels
-
-  if {!$calibration_in_progress} { return }
-  if {$port_labels($port_id) ne ""} {
+  if {![dict exists $reply error]} {
+    logger -p user.info "assigned $path to slot $slot_number"
+    dict unset setimage_failures $key
     return
   }
 
-  set next_calibration_entry [string trim $next_calibration_entry]
-  if {$next_calibration_entry eq ""} {
-    set next_calibration_entry [find_next_calibration_entry]
-  }
+  # A disk was inserted after the slot was listed.
+  if {[dict get $reply error] eq "org.puavo.UsbFactory.SlotInUse"} { return }
 
-  set_port_label $port_id $next_calibration_entry
-  set next_calibration_entry [find_next_calibration_entry]
-
-  update_port_labels_on_disk
-  update_diskdevices true
+  log_varlink_error "SetImage on slot $slot_number" $reply
+  dict set setimage_failures $key [clock milliseconds]
 }
 
-proc check_files {} {
-  global diskdevices image_info pci_path_dir
+proc handle_reset {slot_number path reply} {
+  global setimage_pending
 
-  dict for {devpath devstate} $diskdevices {
-    set full_devpath "${pci_path_dir}/${devpath}"
-    if {[file exists $full_devpath]} {
-      if {[dict get $devstate state] eq "nomedia"} {
-        # new usb device has been inserted, do something
-        add_new_port_if_calibrating [dict get $devstate port_id]
-        dict set diskdevices $devpath model [lookup_usbdevice_model $devpath]
+  dict unset setimage_pending $slot_number
 
-        # set current device image information from $image_info
-        dict set diskdevices $devpath image_path \
-                 [dict get $image_info image_path]
-        dict set diskdevices $devpath image_size \
-                 [dict get $image_info image_size]
-        dict set diskdevices $devpath version \
-                 [dict get $image_info version]
+  if {[dict exists $reply error]} {
+    log_varlink_error "Reset on slot $slot_number" $reply
+  } else {
+    logger -p user.info "removed $path from slot $slot_number"
+  }
+}
 
-        if {[catch { check_for_space_in_device $devpath } res]} {
-          logger -p user.warning \
-                 "error while checking for space on [dev_logid $devpath]: $res"
-          set_devstate $devpath error
-        } elseif {$res} {
-          set_devstate $devpath verifying
-        } else {
-          set_devstate $devpath nospaceondevice
-        }
-      }
-    } else {
-      set_devstate $devpath nomedia
+proc start_calibration {} {
+  global calibration_fh calibration_session calibration_slots \
+         calibration_started paths
+
+  if {$calibration_fh ne ""} { stop_calibration }
+
+  set calibration_started [clock milliseconds]
+
+  set cmd [list $paths(varlink_helper) --more Calibrate]
+  if {[catch { open "|$cmd" } fh]} {
+    logger -p user.err "could not start calibration: $fh"
+    return
+  }
+
+  logger -p user.notice "starting calibration"
+
+  fconfigure $fh -blocking 0 -encoding utf-8
+  fileevent $fh readable [list handle_calibration_replies $fh]
+  set calibration_fh      $fh
+  set calibration_session ""
+  set calibration_slots   [list]
+
+  update_calibration_state
+}
+
+proc end_calibration {} {
+  global calibration_fh calibration_session calibration_slots known_jobs
+
+  set calibration_fh      ""
+  set calibration_session ""
+  set calibration_slots   [list]
+
+  # The slot numbers may now refer to other ports.
+  set known_jobs [dict create]
+
+  update_calibration_state
+}
+
+# Closing the stream discards the proposed map.
+proc stop_calibration {} {
+  global calibration_fh
+
+  set fh $calibration_fh
+  catch { exec kill {*}[pid $fh] }
+  fconfigure $fh -blocking 1
+  catch { close $fh }
+
+  logger -p user.notice "calibration cancelled"
+  end_calibration
+}
+
+proc handle_calibration_replies {fh} {
+  global calibration_fh calibration_session calibration_slots
+
+  while {$fh eq $calibration_fh && [gets $fh line] >= 0} {
+    if {[catch { ::json::json2dict $line } reply]} {
+      logger -p user.err "invalid reply from puavo-usb-factory-varlink: $line"
+      continue
+    }
+
+    if {[dict exists $reply error]} {
+      log_varlink_error Calibrate $reply
+      continue
+    }
+
+    set parameters [dict get $reply parameters]
+    if {[dict exists $parameters slot]} {
+      set slot_number [dict get $parameters slot]
+      lappend calibration_slots $slot_number
+      logger -p user.notice \
+             "calibrated slot $slot_number: [dict get $parameters paths]"
+      update_calibration_state
+    } elseif {$calibration_session eq ""} {
+      set calibration_session [dict get $parameters session]
     }
   }
 
-  after 250 check_files
+  if {$fh eq $calibration_fh && [eof $fh]} {
+    fconfigure $fh -blocking 1
+    catch { close $fh }
+    logger -p user.notice "calibration ended"
+    end_calibration
+  }
+}
+
+proc finish_calibration {} {
+  global calibration_session
+
+  if {$calibration_session eq ""} { return }
+
+  varlink_call FinishCalibration \
+               [::json::write object \
+                              session [::json::write string \
+                                                     $calibration_session]] \
+               handle_finish_calibration
+}
+
+proc handle_finish_calibration {reply} {
+  if {[dict exists $reply error]} {
+    log_varlink_error FinishCalibration $reply
+    return
+  }
+
+  # The daemon ends the Calibrate stream after saving the map.
+  logger -p user.notice "saved the slot map"
+}
+
+proc update_calibration_state {} {
+  global calibration_fh calibration_in_progress calibration_slots \
+         next_calibration_entry
+
+  set calibration_in_progress [expr { $calibration_fh ne "" }]
+
+  if {$calibration_in_progress} {
+    set next_calibration_entry [expr { [llength $calibration_slots] + 1 }]
+    show_slots $calibration_slots
+    foreach slot_number $calibration_slots {
+      set_usbicon_state $slot_number nomedia
+    }
+  }
+
+  update_calibration_ui
 }
 
 proc roll_rotating_port_labels {list_index} {
-  global diskdevices rotating_port_labels writable_labels
+  global displayed_slots rotating_port_labels
 
-  if {!$writable_labels} {
-    dict for {devpath devstate} $diskdevices {
-      set port_id [dict get $devstate port_id]
-      set port_ui [dict get $devstate ui]
-      set i [expr { $list_index % [llength $rotating_port_labels($port_id)] }]
-      set labeltext [lindex $rotating_port_labels($port_id) $i]
-      $port_ui itemconfigure port_label -text $labeltext
-    }
+  foreach slot_number $displayed_slots {
+    set labels $rotating_port_labels($slot_number)
+    set labeltext [lindex $labels [expr { $list_index % [llength $labels] }]]
+    [slot_ui $slot_number] itemconfigure port_label -text $labeltext
   }
 
   if {$list_index % (2 * 3 * 5 * 7) == 0} {
@@ -839,61 +910,107 @@ proc set_rotating_label {port_id type messages} {
   set rotating_port_labels($port_id) [list {*}$list_start {*}$list_end]
 }
 
-proc validate_label {value} { expr {[string length $value] <= 12} }
+proc slot_ui {slot_number} { return ".f.disks.slot_${slot_number}" }
 
-proc make_usbport_label {devpath port_id port_ui {port_state ""}} {
-  global bg_image port_labels rotating_port_labels writable_labels
+proc make_slot_ui {slot_number} {
+  global bg_image
 
-  if {$port_state ne ""} { destroy $port_ui }
+  set slot_ui [slot_ui $slot_number]
 
-  set_port_label $port_id [get_label $port_id]
+  set_rotating_label $slot_number port $slot_number
 
-  if {$writable_labels} {
-    ttk::entry $port_ui -textvariable port_labels($port_id) \
-                        -font smallInfoFont -justify center -width 16 \
-                        -validatecommand [list validate_label %P] \
-                        -validate all
-  } else {
-    set bg_color [dict get $bg_image bg_color]
-    canvas $port_ui -background $bg_color -height 42 -highlightthickness 0 \
-                    -width 240
-    $port_ui create image 0 22 -image flash_drive_white -anchor w
+  canvas $slot_ui -background [dict get $bg_image bg_color] -height 42 \
+                  -highlightthickness 0 -width 240
+  $slot_ui create image 0 22 -image flash_drive_white -anchor w
 
-    if {$port_state eq ""} { set port_state nomedia }
-    set_usbicon_state $devpath $port_state
+  set_usbicon_state $slot_number nomedia
 
-    $port_ui create image 0 22 -image "${port_ui}_overlay_image" -anchor w
-    $port_ui create text  132 18 -font smallInfoFont -tags port_label \
-             -text $port_labels($port_id)
+  $slot_ui create image 0 22 -image "${slot_ui}_overlay_image" -anchor w
+  $slot_ui create text  132 18 -font smallInfoFont -tags port_label \
+                               -text $slot_number
+}
+
+proc destroy_slot_ui {slot_number} {
+  global known_jobs rotating_port_labels usbport_images
+
+  set slot_ui [slot_ui $slot_number]
+  destroy $slot_ui
+  image delete "${slot_ui}_overlay_image"
+  dict unset usbport_images "${slot_ui}_overlay_image"
+  dict unset known_jobs $slot_number
+  unset rotating_port_labels($slot_number)
+}
+
+proc recolor_slots {} {
+  global bg_image displayed_slots
+
+  foreach slot_number $displayed_slots {
+    [slot_ui $slot_number] configure -background [dict get $bg_image bg_color]
+  }
+}
+
+proc show_slots {slot_numbers} {
+  global displayed_slots
+
+  if {$slot_numbers eq $displayed_slots} { return }
+
+  foreach slot_number $displayed_slots {
+    if {$slot_number ni $slot_numbers} { destroy_slot_ui $slot_number }
+  }
+  foreach slot_number $slot_numbers {
+    if {$slot_number ni $displayed_slots} { make_slot_ui $slot_number }
+  }
+  set displayed_slots $slot_numbers
+
+  if {[llength $slot_numbers] == 0} {
+    grid .f.disks.noports_message
+    return
   }
 
-  return $port_labels($port_id)
+  grid forget .f.disks.noports_message
+
+  set max_row_elements 13
+  set total_element_count [llength $slot_numbers]
+  set element_count $total_element_count
+  set need_for_columns 1
+  while {$element_count > $max_row_elements} {
+    set element_count [expr { $element_count - $max_row_elements }]
+    incr need_for_columns
+  }
+  set divisor [expr {
+    int(ceil((0.0 + $total_element_count) / $need_for_columns)) }
+  ]
+
+  set row_pos 1
+  set column_pos 1
+  foreach slot_number $slot_numbers {
+    set slot_ui [slot_ui $slot_number]
+    grid forget $slot_ui
+    grid $slot_ui -row $row_pos -column $column_pos -sticky w -ipadx 5
+    if {$row_pos % $divisor == 0} { incr column_pos; set row_pos 0 }
+    incr row_pos
+  }
 }
 
 proc set_usbport_image {port_ui imagename {new_width ""}} {
-  global flash_drive_image_width paths
+  global flash_drive_image_width paths usbport_images
   set ui_image "${port_ui}_overlay_image"
 
+  set options [list -file $paths($imagename)]
   if {$new_width ne ""} {
-    set new_width_in_pixels [
-      expr { int($new_width * $flash_drive_image_width) }
-    ]
-
-    set current_width [$ui_image cget -width]
-    if {$current_width != $new_width_in_pixels} {
-      image create photo $ui_image -file $paths($imagename) \
-                                   -width $new_width_in_pixels
-    }
-  } else {
-    image create photo $ui_image -file $paths($imagename)
+    lappend options -width [expr { int($new_width * $flash_drive_image_width) }]
   }
+
+  # The state is refreshed every second, do not reload unchanged images.
+  if {[dict_get_or $usbport_images "" $ui_image] eq $options} { return }
+
+  image create photo $ui_image {*}$options
+  dict set usbport_images $ui_image $options
 }
 
-proc set_usbicon_state {devpath state {percentage ""} {eta ""}} {
-  global diskdevices
-
-  set port_id [dict get $diskdevices $devpath port_id]
-  set port_ui [dict get $diskdevices $devpath ui]
+proc set_usbicon_state {slot_number state {version ""} {percentage ""} \
+                        {eta ""}} {
+  set port_ui [slot_ui $slot_number]
 
   # Make writing progress go from 1/4 to 7/8,
   # the rest is verification progress (and change colour to indicate that).
@@ -911,9 +1028,11 @@ proc set_usbicon_state {devpath state {percentage ""} {eta ""}} {
       set msg [ui_msg messages error]
     }
     finished {
-      set version [dict get $diskdevices $devpath version]
       set imagename flash_drive_green
       set msg "[ui_msg messages finished] $version"
+    }
+    noimage {
+      set imagename flash_drive_grey
     }
     nomedia {
       set imagename flash_drive_white
@@ -923,7 +1042,7 @@ proc set_usbicon_state {devpath state {percentage ""} {eta ""}} {
       set msg [ui_msg messages nospaceondevice]
     }
     start_writing {
-      if {([clock milliseconds] / 250) % 2 == 0} {
+      if {[clock seconds] % 2 == 0} {
         set imagename flash_drive_magenta
       } else {
         set imagename flash_drive_white
@@ -931,19 +1050,11 @@ proc set_usbicon_state {devpath state {percentage ""} {eta ""}} {
       set msg [ui_msg messages start_writing]
     }
     verifying {
-      set version [dict get $diskdevices $devpath version]
-      set imagename  flash_drive_yellow
-      set startpoint $initial_offset
-      set msg        "[ui_msg messages verifying] $version"
-    }
-    verifying_after_write {
-      set version [dict get $diskdevices $devpath version]
       set imagename  flash_drive_yellow
       set startpoint [expr { $cutpoint + 0.02 }]
       set msg        "[ui_msg messages verifying] $version"
     }
     writing {
-      set version [dict get $diskdevices $devpath version]
       set imagename  flash_drive_blue
       set startpoint $initial_offset
       set endpoint   $cutpoint
@@ -953,213 +1064,19 @@ proc set_usbicon_state {devpath state {percentage ""} {eta ""}} {
 
   set new_width ""
   if {$msg ne ""} {
-    if {($percentage ne "") && ($eta ne "")} {
+    if {$percentage ne ""} {
       set new_width [expr {
         $startpoint + ($percentage/100.0) * ($endpoint - $startpoint)
       }]
-      set_rotating_label $port_id messages [list $msg $eta]
-    } else {
-      if {$startpoint ne ""} { set new_width $startpoint }
-      set_rotating_label $port_id messages [list $msg]
+    } elseif {$startpoint ne ""} {
+      set new_width $startpoint
     }
+    set_rotating_label $slot_number messages [list $msg $eta]
   } else {
-    set_rotating_label $port_id messages [list]
+    set_rotating_label $slot_number messages [list]
   }
 
   set_usbport_image $port_ui $imagename $new_width
-}
-
-proc update_new_usbports {} {
-  global new_usbports
-
-  try {
-    set _new_usbports [dict create]
-
-    foreach pci_device_path [glob /sys/devices/pci*/0000:*] {
-      set pci_id [file tail $pci_device_path]
-
-      set paths [exec find $pci_device_path -type d \
-                           -regex {.*[.-][0-9]+-port[0-9]+$}]
-
-      foreach path $paths {
-        if {![regexp {([0-9]+)$} $path _ portname]} {
-          continue
-        }
-
-        set _portbase [file tail [file dirname $path]]
-        if {![regexp {^[0-9]+-(.*)$} $_portbase _ portbase]} {
-          continue
-        }
-
-        set usbport [string map [list {:} .$portname:] \
-                                $portbase]
-        set port_id "${pci_id}/${usbport}"
-        set devpath "pci-${pci_id}-usb-0:${usbport}-scsi-0:0:0:0"
-        dict set _new_usbports $port_id $devpath
-      }
-    }
-  } on error {errmsg} {
-    logger -p user.warning "error updating usbports: $errmsg"
-    return
-  }
-
-  set new_usbports $_new_usbports
-}
-
-proc update_diskdevices_loop {} {
-  update_diskdevices
-  after 3000 update_diskdevices_loop
-}
-
-proc get_label {port_id} {
-  global port_labels
-  expr {
-    [info exists port_labels($port_id)]
-      ? $port_labels($port_id)
-      : ""
-  }
-}
-
-proc dictionary_sort_by_label {lst} {
-  set labels [lmap p $lst { list $p [get_label $p] } ]
-  lmap x [lsort -index 1 -dictionary $labels] \
-         { lindex $x 0 }
-}
-
-proc update_diskdevices {{force_ui_update false}} {
-  global bg_image diskdevices pci_path_dir new_usbports usbports port_labels \
-         writable_labels
-
-  update_new_usbports
-
-  set regrid false
-
-  set diskdevices_in_hubs [dict create]
-  # list all diskdevices in new hubs
-  foreach devpath [dict values $new_usbports] {
-    dict set diskdevices_in_hubs $devpath 1
-  }
-
-  # check all our current diskdevices and remove those
-  # that are not in current hubs
-  foreach devpath [dict keys $diskdevices] {
-    if {[dict exists $diskdevices_in_hubs $devpath]} {
-      continue
-    }
-
-    # $devpath is gone from usbports, remove it and its UI
-
-    logger -p user.info \
-           "removing [dev_logid $devpath] because it is no longer attached"
-
-    destroy [dict get $diskdevices $devpath ui]
-    close_if_open $devpath
-    dict unset diskdevices $devpath
-    set regrid true
-
-    dict for {port_id usbport_devpath} $usbports {
-      if {$devpath eq $usbport_devpath} {
-        dict unset usbports $port_id
-      }
-    }
-  }
-
-  set ui_elements [list]
-
-  set sorted_ports [dictionary_sort_by_label [dict keys $new_usbports]]
-
-  foreach port_id $sorted_ports {
-    set devpath [dict get $new_usbports $port_id]
-    set port_ui ".f.disks.port_[string map {. _} $port_id]"
-
-    # Add UI for port and add it to diskdevices to manage.
-    # Test for diskdevice existence, because the same $devpath
-    # may be in two different products (USB2.0 vs. USB3.0).
-    if {[dict exists $diskdevices $devpath]} {
-      if {$force_ui_update} {
-        set port_state [dict get $diskdevices $devpath state]
-        make_usbport_label $devpath $port_id $port_ui $port_state
-        set regrid true
-      }
-
-    } else {
-      dict set diskdevices $devpath [
-        dict create fh                ""       \
-                    image_size        ""       \
-                    model             ""       \
-                    port_id           $port_id \
-                    progress_list     [list]   \
-                    state             nomedia  \
-                    ui                $port_ui \
-                    verify_start_time ""       \
-                    version           ""       \
-                    write_start_time  ""       ]
-      make_usbport_label $devpath $port_id $port_ui
-      logger -p user.info "device [dev_logid $devpath] attached"
-      set regrid true
-    }
-
-    if {$port_labels($port_id) ne ""} {
-      if {$port_ui ni $ui_elements} {
-        lappend ui_elements $port_ui
-      }
-      dict set usbports $port_id $devpath
-    }
-  }
-
-  if {[llength $ui_elements] == 0} {
-    grid .f.disks.noports_message
-  } else {
-    grid forget .f.disks.noports_message
-    if {$regrid} {
-      set max_row_elements 13
-      set total_element_count [llength $ui_elements]
-      set element_count $total_element_count
-      set need_for_columns 1
-      while {$element_count > $max_row_elements} {
-        set element_count [expr { $element_count - $max_row_elements }]
-        incr need_for_columns
-      }
-      set divisor [expr {
-        int(ceil((0.0 + $total_element_count) / $need_for_columns)) }
-      ]
-
-      set row_pos 1
-      set column_pos 1
-      foreach ui $ui_elements {
-        grid forget $ui
-        grid $ui -row $row_pos -column $column_pos -sticky w -ipadx 5
-        if {$row_pos % $divisor == 0} { incr column_pos; set row_pos 0 }
-        incr row_pos
-      }
-    }
-  }
-}
-
-proc read_port_labels_from_disk {} {
-  global calibration_in_progress next_calibration_entry paths port_labels
-  set config_json_path "$paths(puavo_usb_factory_workdir)/config.json"
-
-  if {![file exists $config_json_path]} {
-    set next_calibration_entry 1
-    return
-  }
-
-  try {
-    set config [::json::json2dict [read_file $config_json_path]]
-  } on error {errmsg} {
-    logger -p user.warning "error reading config from disk: $errmsg"
-    set next_calibration_entry 1
-    return
-  }
-
-  dict for {port_id value} [dict get $config port_labels] {
-    # we have at least one port label, thus we do not need to force calibration
-    set calibration_in_progress false
-    set port_labels($port_id) $value
-  }
-
-  set next_calibration_entry [find_next_calibration_entry]
 }
 
 proc write_file {path data} {
@@ -1170,21 +1087,6 @@ proc write_file {path data} {
   close $fh
 
   file rename -force $tmpfile $path
-}
-
-proc update_port_labels_on_disk {} {
-  global paths port_labels
-  set usblabels_json_path "$paths(puavo_usb_factory_workdir)/config.json"
-
-  set port_labels_obj [dict create]
-  foreach {k v} [array get port_labels] {
-    if {$v eq ""} { continue }
-    dict set port_labels_obj $k [::json::write string $v]
-  }
-
-  write_file $usblabels_json_path \
-             [::json::write object port_labels \
-                                   [::json::write object {*}$port_labels_obj]]
 }
 
 proc scroll_topbanner {} {
@@ -1212,6 +1114,7 @@ proc update_content_dir {} {
     dict set bg_image bg_color [read_file "${content_dir}/UI.png.bg_color"]
   }
 
+  recolor_slots
   update_image_info
   update_content_dirs_ui true
   queue_background_resizing 0
@@ -1464,55 +1367,36 @@ proc update_content_dirs_ui {visible} {
   pack .f.content_dirs -after .f.disks -side right -anchor w -padx 10
 }
 
-proc switch_ui_mode {{uimode ""}} {
-  global calibration_in_progress writable_labels
+proc toggle_settings_mode {} {
+  global settings_mode
 
-  switch -- $uimode {
-    calibration {
-      set calibration_in_progress true
-      set writable_labels false
-    }
-    normal {
-      set calibration_in_progress false
-      set writable_labels false
-    }
-    default {
-      set calibration_in_progress false
-      set writable_labels [expr { $writable_labels ? "false" : "true" }]
-    }
-  }
+  set settings_mode [expr { !$settings_mode }]
 
-  if {!$writable_labels} {
-    wm attributes . -fullscreen 1
-    update_calibration_ui true
-    update_content_dirs_ui false
-    update_port_labels_on_disk
-    download_images
-  } else {
+  if {$settings_mode} {
     update_content_dirs_ui true
-    update_calibration_ui false
     wm attributes . -fullscreen 0
+  } else {
+    wm attributes . -fullscreen 1
+    update_content_dirs_ui false
+    download_images
   }
-  update_diskdevices true
+
+  update_calibration_ui
 }
 
-proc update_calibration_ui {show_calibration} {
-  global calibration_in_progress
+proc update_calibration_ui {} {
+  global calibration_in_progress settings_mode
 
-  if {$show_calibration} {
-    if {$calibration_in_progress} {
-      pack .f.oper.calibration.input -anchor w
-      .f.oper.calibration.info configure \
-        -text [ui_msg "Stop calibration by pressing Ctrl+R"]
-      pack .f.oper.calibration.info -anchor w
-    } else {
-      pack forget .f.oper.calibration.input .f.oper.calibration.info
-    }
-  } else {
-    pack forget .f.oper.calibration.input .f.oper.calibration.info
-    set msg [ui_msg "Continue calibration by pressing Ctrl+R"]
-    set msg "${msg}\n[ui_msg "Recalibrate all by pressing Ctrl+Shift+R"]"
-    .f.oper.calibration.info configure -text $msg
+  pack forget .f.oper.calibration.input .f.oper.calibration.info
+
+  if {$calibration_in_progress} {
+    pack .f.oper.calibration.input -anchor w
+    .f.oper.calibration.info configure \
+      -text [ui_msg "Stop calibration by pressing Ctrl+R"]
+    pack .f.oper.calibration.info -anchor w
+  } elseif {$settings_mode} {
+    .f.oper.calibration.info configure \
+      -text [ui_msg "Recalibrate all by pressing Ctrl+Shift+R"]
     pack .f.oper.calibration.info -anchor w
   }
 }
@@ -1620,10 +1504,8 @@ ttk::frame .f.oper.calibration
 ttk::frame .f.oper.calibration.input
 ttk::label .f.oper.calibration.input.descr -font infoFont \
            -text [ui_msg "Put the next usb drive into port:"]
-ttk::entry .f.oper.calibration.input.entry -font infoFont -justify center \
-           -width 16 -textvariable next_calibration_entry \
-           -validatecommand [list validate_label %P] \
-           -validate all
+ttk::label .f.oper.calibration.input.entry -font infoFont -justify center \
+           -width 16 -textvariable next_calibration_entry
 ttk::label .f.oper.calibration.info -font infoFont
 
 ttk::label .f.oper.support -font infoFont -anchor e -justify right \
@@ -1662,26 +1544,20 @@ bind . <Configure> {
   }
 }
 
-bind . <Shift-Control-r> { activate_calibration initial }
-bind . <Shift-Control-R> { activate_calibration initial }
-bind . <Control-r> activate_calibration
-bind . <Control-R> activate_calibration
-bind . <Control-x> switch_ui_mode
-bind . <Control-X> switch_ui_mode
+bind . <Shift-Control-r> start_calibration
+bind . <Shift-Control-R> start_calibration
+bind . <Control-r> finish_calibration
+bind . <Control-R> finish_calibration
+bind . <Control-x> toggle_settings_mode
+bind . <Control-X> toggle_settings_mode
 
 scroll_topbanner
-read_port_labels_from_disk
 update_image_info_loop
-update_diskdevices_loop
-check_files
 roll_rotating_port_labels 0
-
-if {$calibration_in_progress} {
-  switch_ui_mode calibration
-} else {
-  switch_ui_mode normal
-}
-
+update_content_dirs_ui false
+update_calibration_ui
 download_images
+start_varlink_bridge
+poll_daemon
 
 logger -p user.info "gui done, processing events"

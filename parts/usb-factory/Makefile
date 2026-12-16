@@ -1,6 +1,7 @@
 prefix = /usr/local
 exec_prefix = $(prefix)
 bindir = $(exec_prefix)/bin
+libdir = $(exec_prefix)/lib
 datarootdir = $(prefix)/share
 
 ifeq ($(prefix), /usr/local)
@@ -27,12 +28,15 @@ all:
 .PHONY: installdirs
 installdirs:
 	mkdir -p $(DESTDIR)$(bindir)
+	mkdir -p $(DESTDIR)$(libdir)/puavo-usb-factory
 	mkdir -p $(DESTDIR)$(datarootdir)/puavo-usb-factory
 	mkdir -p $(DESTDIR)$(sysconfdir)/sudoers.d
 
 .PHONY: install
 install: installdirs
 	$(INSTALL_PROGRAM) -t $(DESTDIR)$(bindir) puavo-usb-factory
+	$(INSTALL_PROGRAM) -t $(DESTDIR)$(libdir)/puavo-usb-factory \
+		puavo-usb-factory-varlink
 	$(INSTALL_DATA) -t $(DESTDIR)$(datarootdir)/puavo-usb-factory \
 		${FLASHDRIVE_IMAGES}
 	$(INSTALL) -m 440 -t $(DESTDIR)$(sysconfdir)/sudoers.d \
